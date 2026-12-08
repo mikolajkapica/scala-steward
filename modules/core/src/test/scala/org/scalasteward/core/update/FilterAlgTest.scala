@@ -1106,4 +1106,267 @@ class FilterAlgTest extends FunSuite with Http4sDsl[MockEff] with ClearOsvCache 
       Right(minor.asSoleUpdate)
     )
   }
+
+  test("transitive cooldown: minor > 30 days unlocks latest patch > 3 days") {
+    val now = Timestamp(100.days.toMillis)
+    def daysAgo(days: Int): Option[Timestamp] = Some(Timestamp((100 - days).days.toMillis))
+
+    val config = RepoConfig(
+      updates = UpdatesConfig(cooldown = CooldownConfig(30.days).some).some,
+      dependencyOverrides = List(
+        GroupRepoConfig(
+          cooldown = CooldownConfig(3.days).some,
+          dependency = UpdatePattern(
+            "*".g,
+            None,
+            VersionPattern(change = SemVer.Change.Patch.some).some
+          )
+        )
+      ).some
+    )
+
+    // 1.1.0 is > 30d old so 1.1.2 (> 3d old) is selected, while 1.1.3 (< 3d old) is blocked;
+    // 1.2.0 is only 10d old so 1.2.1 (> 3d old) remains blocked.
+    val update = ArtifactUpdateCandidates(
+      ArtifactForUpdate(CrossDependency("com.example".g % "widgets".a % "1.0.0")),
+      Nel.of(
+        VersionWithFirstSeen("1.1.2".v, daysAgo(5)),
+        VersionWithFirstSeen("1.1.0".v, daysAgo(40)),
+        VersionWithFirstSeen("1.1.1".v, daysAgo(20)),
+        VersionWithFirstSeen("1.1.3".v, daysAgo(1)),
+        VersionWithFirstSeen("1.2.0".v, daysAgo(10)),
+        VersionWithFirstSeen("1.2.1".v, daysAgo(4))
+      )
+    )
+    assertEquals(
+      localFilter(update, config, now, cooldownExempt = None),
+      Right(update.asSpecificUpdate("1.1.2".v))
+    )
+
+    // Same-minor patch is still preferred over jumping to a mature newer minor.
+    val withCurrentPatch = update.copy(
+      newerVersionsWithFirstSeen =
+        VersionWithFirstSeen("1.0.1".v, daysAgo(5)) :: update.newerVersionsWithFirstSeen
+    )
+    assertEquals(
+      localFilter(withCurrentPatch, config, now, cooldownExempt = None),
+      Right(withCurrentPatch.asSpecificUpdate("1.0.1".v))
+    )
+
+    // When the new minor itself is < 30d old, its > 3d patches are not unlocked.
+    val tooRecentMinor = ArtifactUpdateCandidates(
+      ArtifactForUpdate(CrossDependency("com.example".g % "widgets".a % "1.0.0")),
+      Nel.of(
+        VersionWithFirstSeen("1.1.0".v, daysAgo(10)),
+        VersionWithFirstSeen("1.1.1".v, daysAgo(5))
+      )
+    )
+    assertEquals(
+      localFilter(tooRecentMinor, config, now, cooldownExempt = None),
+      Left(TooRecentForCooldown(tooRecentMinor))
+    )
+  }
+
+  test("transitive cooldown: pre-release does not unlock a newer minor series") {
+    val now = Timestamp(100.days.toMillis)
+    def daysAgo(days: Int): Option[Timestamp] = Some(Timestamp((100 - days).days.toMillis))
+
+    val config = RepoConfig(
+      updates = UpdatesConfig(cooldown = CooldownConfig(30.days).some).some,
+      dependencyOverrides = List(
+        GroupRepoConfig(
+          cooldown = CooldownConfig(3.days).some,
+          dependency = UpdatePattern(
+            "*".g,
+            None,
+            VersionPattern(change = SemVer.Change.Patch.some).some
+          )
+        ),
+        GroupRepoConfig(
+          cooldown = CooldownConfig(3.days).some,
+          dependency = UpdatePattern(
+            "*".g,
+            None,
+            VersionPattern(change = SemVer.Change.PreRelease.some).some
+          )
+        )
+      ).some
+    )
+
+    val update = ArtifactUpdateCandidates(
+      ArtifactForUpdate(CrossDependency("com.example".g % "widgets".a % "1.0.0")),
+      Nel.of(
+        VersionWithFirstSeen("1.1.0-RC1".v, daysAgo(40)),
+        VersionWithFirstSeen("1.1.0".v, daysAgo(5)),
+        VersionWithFirstSeen("1.1.1".v, daysAgo(4))
+      )
+    )
+    assertEquals(
+      localFilter(update, config, now, cooldownExempt = None),
+      Left(
+        NoSuitableNextVersion(
+          update.copy(newerVersionsWithFirstSeen =
+            Nel.one(VersionWithFirstSeen("1.1.0-RC1".v, daysAgo(40)))
+          )
+        )
+      )
+    )
+  }
+
+  test("transitive cooldown: ignored .0 release still unlocks later patches of the minor") {
+    val now = Timestamp(100.days.toMillis)
+    def daysAgo(days: Int): Option[Timestamp] = Some(Timestamp((100 - days).days.toMillis))
+
+    val config = RepoConfig(
+      updates = UpdatesConfig(
+        ignore = List(
+          UpdatePattern("com.example".g, None, VersionPattern(exact = "1.1.0".some).some)
+        ).some,
+        cooldown = CooldownConfig(30.days).some
+      ).some,
+      dependencyOverrides = List(
+        GroupRepoConfig(
+          cooldown = CooldownConfig(3.days).some,
+          dependency = UpdatePattern(
+            "*".g,
+            None,
+            VersionPattern(change = SemVer.Change.Patch.some).some
+          )
+        )
+      ).some
+    )
+
+    val update = ArtifactUpdateCandidates(
+      ArtifactForUpdate(CrossDependency("com.example".g % "widgets".a % "1.0.0")),
+      Nel.of(
+        VersionWithFirstSeen("1.1.0".v, daysAgo(40)),
+        VersionWithFirstSeen("1.1.1".v, daysAgo(5))
+      )
+    )
+    assertEquals(
+      localFilter(update, config, now, cooldownExempt = None),
+      Right(update.asSpecificUpdate("1.1.1".v))
+    )
+  }
+
+  test("transitive cooldown: major -> minor -> patch chain") {
+    val now = Timestamp(200.days.toMillis)
+    def daysAgo(days: Int): Option[Timestamp] = Some(Timestamp((200 - days).days.toMillis))
+
+    val config = RepoConfig(
+      updates = UpdatesConfig(cooldown = CooldownConfig(3.days).some).some,
+      dependencyOverrides = List(
+        GroupRepoConfig(
+          cooldown = CooldownConfig(90.days).some,
+          dependency = UpdatePattern(
+            "*".g,
+            None,
+            VersionPattern(change = SemVer.Change.Major.some).some
+          )
+        ),
+        GroupRepoConfig(
+          cooldown = CooldownConfig(30.days).some,
+          dependency = UpdatePattern(
+            "*".g,
+            None,
+            VersionPattern(change = SemVer.Change.Minor.some).some
+          )
+        )
+      ).some
+    )
+
+    val update = ArtifactUpdateCandidates(
+      ArtifactForUpdate(CrossDependency("com.example".g % "widgets".a % "1.0.0")),
+      Nel.of(
+        VersionWithFirstSeen("2.0.0".v, daysAgo(100)),
+        VersionWithFirstSeen("2.1.0".v, daysAgo(40)),
+        VersionWithFirstSeen("2.1.1".v, daysAgo(5)),
+        VersionWithFirstSeen("2.2.0".v, daysAgo(10)),
+        VersionWithFirstSeen("2.2.1".v, daysAgo(4))
+      )
+    )
+    assertEquals(
+      localFilter(update, config, now, cooldownExempt = None),
+      Right(update.asSpecificUpdate("2.1.1".v))
+    )
+  }
+
+  test("transitive cooldown: versionsInCooldown reflects reachable patch cooldown") {
+    val now = Timestamp(100.days.toMillis)
+    def daysAgo(days: Int): Option[Timestamp] = Some(Timestamp((100 - days).days.toMillis))
+
+    val config = RepoConfig(
+      updates = UpdatesConfig(
+        cooldown = CooldownConfig(30.days, skipForVulnerabilityCheck = Some(false)).some
+      ).some,
+      dependencyOverrides = List(
+        GroupRepoConfig(
+          cooldown = CooldownConfig(3.days, skipForVulnerabilityCheck = Some(true)).some,
+          dependency = UpdatePattern(
+            "*".g,
+            None,
+            VersionPattern(change = SemVer.Change.Patch.some).some
+          )
+        )
+      ).some
+    )
+
+    val withMatureMinor = ArtifactUpdateCandidates(
+      ArtifactForUpdate(CrossDependency("com.example".g % "widgets".a % "1.0.0")),
+      Nel.of(
+        VersionWithFirstSeen("1.1.0".v, daysAgo(40)),
+        VersionWithFirstSeen("1.1.1".v, daysAgo(1))
+      )
+    )
+    assertEquals(
+      config.updatesOrDefault
+        .versionsInCooldown(withMatureMinor, now, config.dependencyOverridesOrDefault),
+      List("1.1.1".v)
+    )
+
+    val withRecentMinor = ArtifactUpdateCandidates(
+      ArtifactForUpdate(CrossDependency("com.example".g % "widgets".a % "1.0.0")),
+      Nel.of(
+        VersionWithFirstSeen("1.1.0".v, daysAgo(10)),
+        VersionWithFirstSeen("1.1.1".v, daysAgo(1))
+      )
+    )
+    assertEquals(
+      config.updatesOrDefault
+        .versionsInCooldown(withRecentMinor, now, config.dependencyOverridesOrDefault),
+      Nil
+    )
+  }
+
+  test("transitive cooldown: works for build-metadata changes after a reachable patch") {
+    val now = Timestamp(100.days.toMillis)
+    def daysAgo(days: Int): Option[Timestamp] = Some(Timestamp((100 - days).days.toMillis))
+
+    val config = RepoConfig(
+      updates = UpdatesConfig(cooldown = CooldownConfig(30.days).some).some,
+      dependencyOverrides = List(
+        GroupRepoConfig(
+          cooldown = CooldownConfig(3.days).some,
+          dependency = UpdatePattern(
+            "*".g,
+            None,
+            VersionPattern(change = SemVer.Change.BuildMetadata.some).some
+          )
+        )
+      ).some
+    )
+
+    val update = ArtifactUpdateCandidates(
+      ArtifactForUpdate(CrossDependency("com.example".g % "widgets".a % "1.0.0")),
+      Nel.of(
+        VersionWithFirstSeen("1.1.0".v, daysAgo(40)),
+        VersionWithFirstSeen("1.1.1".v, daysAgo(40)),
+        VersionWithFirstSeen("1.1.1+2".v, daysAgo(5))
+      )
+    )
+    assertEquals(
+      localFilter(update, config, now, cooldownExempt = None),
+      Right(update.asSpecificUpdate("1.1.1+2".v))
+    )
+  }
 }

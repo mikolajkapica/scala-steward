@@ -100,7 +100,7 @@ final case class Version(value: String) {
       case _                            => false
     }
 
-  private def isPreRelease: Boolean =
+  def isPreRelease: Boolean =
     components.exists {
       case a: Version.Component.Alpha => a.isPreReleaseIdent
       case _: Version.Component.Hash  => true

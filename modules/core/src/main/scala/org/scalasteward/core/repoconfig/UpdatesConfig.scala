@@ -23,7 +23,6 @@ import io.circe.generic.semiauto.deriveCodec
 import io.circe.refined.*
 import io.circe.{Codec, Decoder}
 import org.scalasteward.core.buildtool.{gradle, maven, mill, sbt}
-import org.scalasteward.core.coursier.VersionsCache.VersionWithFirstSeen
 import org.scalasteward.core.data.{ArtifactUpdateCandidates, GroupId, Update, Version}
 import org.scalasteward.core.scalafmt
 import org.scalasteward.core.update.FilterAlg.*
@@ -108,7 +107,7 @@ final case class UpdatesConfig(
     isAllowed(update)
       .flatMap(isPinned)
       .flatMap(isIgnored)
-      .flatMap(isTooRecent(_, currentTime, dependencyOverrides, cooldownExempt))
+      .flatMap(isTooRecent(_, update, currentTime, dependencyOverrides, cooldownExempt))
 
   def versionsInCooldown(
       update: ArtifactUpdateCandidates,
@@ -120,14 +119,9 @@ final case class UpdatesConfig(
       .flatMap(isIgnored)
       .toList
       .flatMap { allowed =>
-        allowed.newerVersionsWithFirstSeen.toList.filter { versionWithFirstSeen =>
-          cooldownFor(versionWithFirstSeen, allowed, dependencyOverrides).exists { config =>
-            config.skipForVulnerabilityCheckOrDefault &&
-            !versionWithFirstSeen.isOlderThan(config.minimumAge, currentTime)
-          }
-        }
+        val evaluation = evaluateCooldown(update, currentTime, dependencyOverrides)
+        allowed.newerVersions.toList.filter(evaluation.isSkippableForVulnerability)
       }
-      .map(_.version)
 
   def preRelease(update: ArtifactUpdateCandidates): FilterResult =
     isAllowedPreReleases(update)
@@ -161,49 +155,94 @@ final case class UpdatesConfig(
   }
 
   private def isTooRecent(
-      update: ArtifactUpdateCandidates,
+      allowed: ArtifactUpdateCandidates,
+      allCandidates: ArtifactUpdateCandidates,
       currentTime: Timestamp,
       dependencyOverrides: List[GroupRepoConfig],
       cooldownExempt: Option[Version]
-  ): FilterResult =
-    update
-      .filterVersionsWithFirstSeen(
-        keepVersionForCooldown(_, update, currentTime, dependencyOverrides, cooldownExempt)
-      )
-      .toRight(TooRecentForCooldown(update))
+  ): FilterResult = {
+    val evaluation = evaluateCooldown(allCandidates, currentTime, dependencyOverrides)
+    allowed
+      .filterVersions(v => cooldownExempt.contains(v) || evaluation.isAllowed(v))
+      .toRight(TooRecentForCooldown(allowed))
+  }
 
-  private def keepVersionForCooldown(
-      versionWithFirstSeen: VersionWithFirstSeen,
+  private def evaluateCooldown(
       update: ArtifactUpdateCandidates,
       currentTime: Timestamp,
-      dependencyOverrides: List[GroupRepoConfig],
-      cooldownExempt: Option[Version]
-  ): Boolean =
-    cooldownExempt.contains(versionWithFirstSeen.version) ||
-      cooldownFor(versionWithFirstSeen, update, dependencyOverrides)
-        .forall(config => versionWithFirstSeen.isOlderThan(config.minimumAge, currentTime))
-
-  private def cooldownFor(
-      versionWithFirstSeen: VersionWithFirstSeen,
-      update: ArtifactUpdateCandidates,
       dependencyOverrides: List[GroupRepoConfig]
-  ): Option[CooldownConfig] =
-    dependencyOverrides
-      .collectFirstSome { groupRepoConfig =>
-        val matchResult =
-          UpdatePattern.findMatch(List(groupRepoConfig.dependency), update, include = true)
-        Option
-          .when(
-            matchResult.byArtifactId.nonEmpty && matchResult.filteredVersions.contains(
-              versionWithFirstSeen.version
-            )
-          )(groupRepoConfig.cooldown)
-          .flatten
+  ): UpdatesConfig.CooldownEvaluation = {
+    val artifact = update.artifactForUpdate
+    val currentVersion = artifact.currentVersion
+    val matchingOverrides = dependencyOverrides.collect {
+      case GroupRepoConfig(_, Some(cooldownConfig), dependency)
+          if dependency.matchesArtifact(artifact) =>
+        (dependency.version, cooldownConfig)
+    }
+
+    if (matchingOverrides.isEmpty && cooldown.isEmpty) {
+      UpdatesConfig.CooldownEvaluation(
+        allowedVersions = update.newerVersions.toList.toSet,
+        skippableForVulnerability = Set.empty
+      )
+    } else {
+      def cooldownFor(from: Version, to: Version): Option[CooldownConfig] = {
+        val versionUpdate = Version.Update(from, to)
+        matchingOverrides
+          .collectFirst {
+            case (versionPattern, config) if versionPattern.forall(_.matches(versionUpdate)) =>
+              config
+          }
+          .orElse(cooldown)
       }
-      .orElse(cooldown)
+
+      val usesVersionChange = matchingOverrides.exists(_._1.exists(_.change.isDefined))
+      val allowed = Set.newBuilder[Version]
+      val skippable = Set.newBuilder[Version]
+      val reachable = collection.mutable.ListBuffer(currentVersion)
+
+      update.newerVersionsWithFirstSeen.toList.sortBy(_.version).foreach { vwfs =>
+        val bases =
+          if (usesVersionChange) reachable.reverseIterator else Iterator.single(currentVersion)
+        var passes = false
+        var canSkipForVulnerability = false
+
+        while (!passes && bases.hasNext)
+          cooldownFor(bases.next(), vwfs.version) match {
+            case Some(cfg) =>
+              if (vwfs.isOlderThan(cfg.minimumAge, currentTime)) passes = true
+              else if (cfg.skipForVulnerabilityCheckOrDefault) canSkipForVulnerability = true
+            case None =>
+              passes = true
+          }
+
+        if (passes) {
+          allowed += vwfs.version
+          if (usesVersionChange && !vwfs.version.isPreRelease) {
+            reachable += vwfs.version
+          }
+        } else if (canSkipForVulnerability) {
+          skippable += vwfs.version
+        }
+      }
+
+      UpdatesConfig.CooldownEvaluation(allowed.result(), skippable.result())
+    }
+  }
 }
 
 object UpdatesConfig {
+  final private case class CooldownEvaluation(
+      allowedVersions: Set[Version],
+      skippableForVulnerability: Set[Version]
+  ) {
+    def isAllowed(version: Version): Boolean =
+      allowedVersions.contains(version)
+
+    def isSkippableForVulnerability(version: Version): Boolean =
+      skippableForVulnerability.contains(version)
+  }
+
   val defaultFileExtensions: Set[String] =
     Set(
       ".mill",
